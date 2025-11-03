@@ -37,6 +37,7 @@ def normalize(url):
     return url
 
 def load_stopwords(filename='stopwords.txt'):
-    global STOPWORDS
     with open(filename, "r", encoding="utf-8") as f:
-        STOPWORDS = {line.strip().lower() for line in f if line.strip()}
+        words = {line.strip().lower() for line in f if line.strip()}
+        STOPWORDS.clear()
+        STOPWORDS.update(words)

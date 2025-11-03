@@ -2,12 +2,18 @@ import re
 from urllib.parse import urlparse, urldefrag, urlunparse, parse_qs
 from lxml import html, etree
 import configparser
+import shelve
+from utils import stokenizer
+from collections import Counter
+
 from utils import STOPWORDS
 
 INVALID_PATH_STRINGS = ("/wp-json/", "/oembed/", "/xmlrpc.php", "wp-login.php")
 TRAP_QUERY = (
-"filter", "term=", "do=", "tab_files=", "image=", "tab_details=", "ns=", "idx=", "redirect_to=", "C=", "O=",
-"tribe-bar-date=", "ical=", "tribe__ecp_custom_")
+    "filter", "term=", "do=", "tab_files=", "image=", "tab_details=", "ns=", "idx=", "redirect_to=", "C=", "O=",
+    "tribe-bar-date=", "ical=", "tribe__ecp_custom_")
+
+STATS_FILE = "crawler_status.shelve"
 
 
 def scraper(url, resp):
@@ -39,6 +45,10 @@ def extract_next_links(url, resp):
         valid_links = [link for link in links if is_valid(link)]  # get all valid links
         for link in valid_links:
             next_links.append(normalize_url(link))
+
+        # this modifies the etree
+        count_and_update_word(resp.raw_response.url, parsed_resp)
+
     elif resp.status != 200:
         print("status ")
     return next_links
@@ -53,6 +63,12 @@ def is_valid(url):
         parsed = urlparse(url)
         if parsed.scheme not in {"http", "https"}:
             return False
+        if not parsed.hostname:
+            print(f"None hostname url: {url}")
+            return False
+        if parsed.query:
+            if len(parsed.query) > 200:
+                return False
         if not is_allowed_domain(parsed.hostname):
             return False
         if path_has_sus_word(parsed.path):
@@ -79,7 +95,7 @@ def is_valid(url):
             + r"|data|dat|exe|bz2|tar|msi|bin|7z|psd|dmg|iso"
             + r"|epub|dll|cnf|tgz|sha1|class|apk|xml|json|ini"
             + r"|thmx|mso|arff|rtf|jar|csv|ya?ml|log|ttf"
-            + r"|py|txt|ipynb|r|cpp|mht|war|c|tmpl|fnt|java"
+            + r"|py|txt|ipynb|r|cpp|mht|war|c|tmpl|fnt|java|bib|cc|h|hpp"
             + r"|rm|smil|wmv|swf|wma|zip|rar|gz)$", parsed.path.lower())
 
     except TypeError:
@@ -124,7 +140,7 @@ def is_helpdesk_id_query(host, query):
 
 def has_git_dash(host, path, query):
     if "git" in host:
-        if "/-/wikis/" in path :
+        if "/-/wikis/" in path:
             return False
         elif "/-/" in path:
             return True
@@ -157,7 +173,7 @@ def invalid_datasets_page(path, query):
         # print(f"sort:{sort}, orderBy:{orderBy}, search:{search}")
         if search != "":
             return True
-        if not (sort == "desc" and orderBy == "NumHits" ):
+        if not (sort == "desc" and orderBy == "NumHits"):
             return True
 
         idx = query.find("search=")
@@ -197,14 +213,71 @@ def _remove_default_port(netloc, scheme):
         return host
     return netloc
 
-def count_word(raw_content):
-    pass
+
+def count_and_update_word(url, etree_content):
+    IGNORE_TAGS = ("script", "style", "noscript", "template")
+    DROP_LISTS = ("//header", "//footer", "//nav", "//aside", "//form",
+                  "//menu", "//iframe", "//video", "//audio", "//canvas",
+                  "//*[contains(@class, 'nav') or contains(@id, 'navbar') or contains(@class, 'menu')]")
+
+    body = etree_content.xpath("//body")
+    if body:
+        body = body[0]
+    else:
+        body = etree_content
+    etree.strip_elements(body, *IGNORE_TAGS, with_tail=False)
+    for xp in DROP_LISTS:
+        for node in body.xpath(xp):
+            node.getparent().remove(node)
+    text = body.text_content()
+
+    tokenizer = stokenizer.STokenizer(text)
+    with shelve.open(STATS_FILE) as stats:
+        stats.setdefault("word_counter", Counter())
+        stats.setdefault("longest", ("", 0))            # url, num of words
+        tokens = [t for t in tokenizer.tokenize() if t not in STOPWORDS]
+        num_of_words = len(tokens)
+        print(f"found {num_of_words} words in url: {url}")
+        _, longest_words = stats["longest"]
+        word_counter = stats["word_counter"]
+
+        # update "longest" page if necessary
+        if num_of_words > longest_words:
+            stats["longest"] = (url, num_of_words)
+        # update word counter
+        word_counter.update(tokens)
+        stats["word_counter"] = word_counter
+
+        stats.sync()        # sync to the local file
+
+
+def read_unique_url():
+    parser = configparser.ConfigParser()
+    parser.read("config.ini")
+    save_file = parser["LOCAL PROPERTIES"]["SAVE"]
+    counter = 0
+    with shelve.open(save_file) as saved:
+        for url, _ in saved.values():
+            counter += 1
+
+    print(f"Find total {counter} unique pages")
 
 
 def _strip_www(netloc):
     if netloc.startswith('www.'):
         return netloc[4:]
     return netloc
+
+
+def _print_word_count():
+    with shelve.open(STATS_FILE) as stats:
+        stats.setdefault("word_counter", Counter())
+        stats.setdefault("longest", ("", 0))
+        word_counter = stats["word_counter"]
+        url, longest_words = stats["longest"]
+        for word, c in word_counter.most_common(50):
+            print(f"{word} : {c}")
+        print(f"the longest page is : {url}")
 
 
 if __name__ == "__main__":
@@ -214,12 +287,13 @@ if __name__ == "__main__":
     _hostname = parsed.hostname
     _path = parsed.path
     _query = parsed.query
-    _DATE_REGX= re.compile(r"\b\d{4}-(0[1-9]|1[0-2])\b")
+    _DATE_REGX = re.compile(r"\b\d{4}-(0[1-9]|1[0-2])\b")
     # print(_DATE_REGX.search(_url))
     # print(f"invalid datasets page ? : {invalid_datasets_page(_path, _query)}")
 
     # print(f"calendar trap:{is_events_date_trap(_path)}")
     print(is_valid(test_url))
+    read_unique_url()
     # print(f"is allowed domain ? url {_hostname} : {is_allowed_domain(_hostname)}")
     # print(f"is trap query ? query {_query} : {is_trap_query(_query)}")
     # print(f"path : {parsed.path} , under limit? {is_under_page_limit(parsed.path)}")
